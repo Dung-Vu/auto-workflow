@@ -224,15 +224,22 @@ def test_render_uses_excel_formulas_for_derived_columns():
         assert isinstance(cell("VAT"), (int, float))
 
 
-def test_seconds_until_next_run_last_day_2300_ict():
-    now = datetime(2026, 9, 30, 15, 0, tzinfo=timezone.utc)
+def test_seconds_until_next_run_day1_2300_ict():
+    now = datetime(2026, 10, 1, 15, 0, tzinfo=timezone.utc)
     assert ce._seconds_until_next_run(now) == 3600
-    now = datetime(2026, 9, 30, 16, 0, tzinfo=timezone.utc)
-    assert ce._seconds_until_next_run(now) == (datetime(2026, 10, 31, 16, tzinfo=timezone.utc) - now).total_seconds()
-    now = datetime(2026, 2, 3, tzinfo=timezone.utc)
-    assert ce._seconds_until_next_run(now) == (datetime(2026, 2, 28, 16, tzinfo=timezone.utc) - now).total_seconds()
+    now = datetime(2026, 10, 1, 16, 0, tzinfo=timezone.utc)
+    assert ce._seconds_until_next_run(now) == (datetime(2026, 11, 1, 16, tzinfo=timezone.utc) - now).total_seconds()
+    now = datetime(2026, 11, 30, 16, tzinfo=timezone.utc)
+    assert ce._seconds_until_next_run(now) == (datetime(2026, 12, 1, 16, tzinfo=timezone.utc) - now).total_seconds()
     now = datetime(2026, 12, 31, 17, tzinfo=timezone.utc)
-    assert ce._seconds_until_next_run(now) == (datetime(2027, 1, 31, 16, tzinfo=timezone.utc) - now).total_seconds()
+    assert ce._seconds_until_next_run(now) == (datetime(2027, 1, 1, 16, tzinfo=timezone.utc) - now).total_seconds()
+
+
+def test_previous_month_uses_ict():
+    assert ce._previous_month(datetime(2026, 12, 1, 16, tzinfo=timezone.utc)) == (2026, 11)
+    assert ce._previous_month(datetime(2027, 1, 1, 16, tzinfo=timezone.utc)) == (2026, 12)
+    # 30/11 18:00 UTC is already 01/12 ICT
+    assert ce._previous_month(datetime(2026, 11, 30, 18, tzinfo=timezone.utc)) == (2026, 11)
 
 
 def test_deliver_attaches_links_and_notifies():

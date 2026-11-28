@@ -18,7 +18,9 @@ Money columns:
   - Số tiền hoàn lại khách   = cash refunded on credit notes (column shown only if any)
   - Số tiền nợ còn lại       = amount_total − (L1 + L2 + ... − refunded) (current receivable)
 
-The scheduler runs on the last day of each month at 23:00 ICT (16:00 UTC),
+The scheduler runs on day 1 of each month at 23:00 ICT (16:00 UTC) and exports
+the PREVIOUS month — Accounting finishes the bank sub-ledger for the last days
+of the month during day 1, so exporting on the last day missed them. It
 attaches the file to a fixed project.task, adds a download link to the task
 description and posts an internal note tagging the configured partners.
 """
@@ -40,7 +42,7 @@ logger = logging.getLogger(__name__)
 
 ICT = timezone(timedelta(hours=7))
 
-# 23:00 ICT on the last day of the month == 16:00 UTC the same day
+# 23:00 ICT on day 1 of the month == 16:00 UTC the same day
 TARGET_HOUR_UTC = 16
 TARGET_MINUTE_UTC = 0
 
@@ -590,16 +592,21 @@ def run_commission_export(year=None, month=None, dry_run=False):
 # ---------------------------------------------------------------------------
 
 def _seconds_until_next_run(now=None):
-    """Seconds until the next last-day-of-month 16:00 UTC (23:00 ICT)."""
+    """Seconds until the next day-1 16:00 UTC (23:00 ICT)."""
     now = now or datetime.now(timezone.utc)
     year, month = now.year, now.month
     for _ in range(2):
-        last_day = calendar.monthrange(year, month)[1]
-        target = datetime(year, month, last_day, TARGET_HOUR_UTC, TARGET_MINUTE_UTC, tzinfo=timezone.utc)
+        target = datetime(year, month, 1, TARGET_HOUR_UTC, TARGET_MINUTE_UTC, tzinfo=timezone.utc)
         if now < target:
             return (target - now).total_seconds()
         year, month = (year + 1, 1) if month == 12 else (year, month + 1)
     raise AssertionError("unreachable")
+
+
+def _previous_month(now=None):
+    """(year, month) of the ICT month before ``now``."""
+    now = (now or datetime.now(timezone.utc)).astimezone(ICT)
+    return (now.year - 1, 12) if now.month == 1 else (now.year, now.month - 1)
 
 
 def _scheduler_loop():
@@ -614,7 +621,8 @@ def _scheduler_loop():
         if not _scheduler_running:
             break
         try:
-            run_commission_export(dry_run=False)
+            year, month = _previous_month()
+            run_commission_export(year, month, dry_run=False)
         except Exception:
             logger.exception("[COMM-EXPORT] Export failed")
         time.sleep(120)
@@ -632,13 +640,13 @@ def start_commission_export_scheduler():
         return
     _scheduler_running = True
     threading.Thread(target=_scheduler_loop, name="commission-export-scheduler", daemon=True).start()
-    logger.info("[COMM-EXPORT] Scheduler started — target: last day of month 23:00 ICT")
+    logger.info("[COMM-EXPORT] Scheduler started — target: day 1 23:00 ICT, exports previous month")
 
 
 def get_commission_export_status():
     return {
         "scheduler_active": _scheduler_running,
-        "target_time": "last day of month 23:00 ICT (16:00 UTC)",
+        "target_time": "day 1 of month 23:00 ICT (16:00 UTC), exports previous month",
         "task_id": getattr(Config, "COMMISSION_EXPORT_TASK_ID", None),
         "last_run": _last_run,
         "last_result": _last_result,

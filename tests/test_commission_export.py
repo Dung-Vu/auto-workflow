@@ -82,6 +82,7 @@ def _order(oid, name, date_order, invoices, total=1100.0, untaxed=1000.0, sp1=90
         "x_sale_order_tag_ids": [1], "amount_undiscounted": 1200.0, "x_studio_total_discount": 200.0,
         "amount_untaxed": untaxed, "amount_tax": total - untaxed, "amount_total": total,
         "x_studio_commission_revenue": sp1, "x_studio_commission_revenue_sp2": sp2,
+        "x_studio_ratio": 0.5 if sp2_name else 1.0,
         ce.ORDER_STATE_FIELD: "In progress", "user_id": [1, "Sale 1"],
         "x_studio_salesperson_2": [2, sp2_name] if sp2_name else False,
         "invoice_ids": invoices,
@@ -148,6 +149,9 @@ def test_build_report_sheets_and_money():
     assert cur["non_revenue_fee"] == 1000.0 - (400.0 + 100.0)
     assert [p["amount"] for p in cur["payments"]] == [500.0, 300.0]  # refund offset ignored
     assert cur["remaining"] == 1100.0 - (500.0 + 300.0)
+    assert cur["paid_in_month"] == 800.0 and cur["paid_other"] == 0.0
+    assert cur["pay_dates"] == "02/09/2026, 20/09/2026"
+    assert cur["ratio"] == 0.5
     assert cur["salers"] == "Sale 1 / Sale 2"
     assert cur["tags"] == "Rèm"
     assert cur["address"] == "1 Lê Lợi, Q1, TP Hồ Chí Minh"
@@ -156,6 +160,9 @@ def test_build_report_sheets_and_money():
 
     old = r["debt"][0]
     assert old["remaining"] == 1100.0 - 800.0
+    # only the September payment counts in the month; May deposit kept apart
+    assert old["paid_in_month"] == 200.0 and old["paid_other"] == 600.0
+    assert old["pay_dates"] == "15/09/2026"
 
 
 def test_split_payment_across_invoices_counts_once():
@@ -196,7 +203,18 @@ def test_render_dynamic_columns():
     assert wb.sheetnames == [ce.SHEET_CURRENT, ce.SHEET_DEBT, ce.SHEET_UNMATCHED]
     assert [c.value for c in wb[ce.SHEET_UNMATCHED][2]][:2] == ["PBNK/8", datetime(2026, 9, 9)]
     cur = [c.value for c in wb[ce.SHEET_CURRENT][1]]
-    assert "Số tiền Cọc L2" in cur and "Số tiền Cọc L3" not in cur
+    assert not any(h.startswith("Số tiền Cọc L") or h.startswith("Ngày chuyển cọc") for h in cur)
+    assert {"Ratio", "Số tiền thanh toán trong tháng", "Ngày thanh toán"} <= set(cur)
+    assert "Đã thanh toán ngoài tháng" not in cur
+    debt_ws = wb[ce.SHEET_DEBT]
+    debt_head = [c.value for c in debt_ws[1]]
+    assert "Ratio" in debt_head and "Đã thanh toán ngoài tháng" in debt_head
+    ws = wb[ce.SHEET_CURRENT]
+    assert ws.cell(row=2, column=cur.index("Ratio") + 1).value == 0.5
+    assert ws.cell(row=2, column=cur.index("Ngày thanh toán") + 1).value == "02/09/2026, 20/09/2026"
+    assert ws.cell(row=2, column=cur.index("Số tiền thanh toán trong tháng") + 1).value == 800.0
+    # ratio is not summed in the TỔNG row
+    assert ws.cell(row=3, column=cur.index("Ratio") + 1).value is None
     assert "TỔNG SAU KHI CHIA (HH) - SALER 2" in cur
     debt = [c.value for c in wb[ce.SHEET_DEBT][1]]
     assert "TỔNG SAU KHI CHIA (HH) - SALER 2" not in debt
@@ -216,8 +234,9 @@ def test_render_uses_excel_formulas_for_derived_columns():
         assert cell("Total Discount") == f"={col['Số tiền trước chiết khấu']}2-{col['TỔNG TIỀN SAU CHIẾT KHẤU (CHƯA BAO GỒM VAT)']}2"
         assert cell("TỔNG SAU VAT") == f"={col['TỔNG TIỀN SAU CHIẾT KHẤU (CHƯA BAO GỒM VAT)']}2+{col['VAT']}2"
         assert cell("PHÍ KHÔNG TÍNH DOANH SỐ").startswith(f"={col['TỔNG TIỀN SAU CHIẾT KHẤU (CHƯA BAO GỒM VAT)']}2-(")
-        paid = ",".join(f"{col[h]}2" for h in head if h.startswith("Số tiền Cọc L"))
-        expected = f"={col['TỔNG SAU VAT']}2-SUM({paid})"
+        expected = f"={col['TỔNG SAU VAT']}2-{col['Số tiền thanh toán trong tháng']}2"
+        if "Đã thanh toán ngoài tháng" in col:
+            expected += f"-{col['Đã thanh toán ngoài tháng']}2"
         if "Số tiền hoàn lại khách" in col:
             expected += f"+{col['Số tiền hoàn lại khách']}2"
         assert cell("Số tiền Nợ còn lại") == expected
@@ -276,6 +295,7 @@ def test_credit_carried_between_orders_counts_as_cash():
     r = ce.build_report(2026, 9, client=f)
     cur, old = r["current"][0], r["debt"][0]
     assert [p["amount"] for p in cur["payments"]] == [500.0, 70.0, 300.0]
+    assert cur["paid_in_month"] == 870.0 and cur["pay_dates"] == "02/09/2026, 05/09/2026, 20/09/2026"
     assert old["refunded"] == 70.0
     assert cur["remaining"] == 1100.0 - 870.0
     assert old["remaining"] == 1100.0 - (800.0 - 70.0)
@@ -296,4 +316,4 @@ def test_invoice_only_lines_adjust_remaining_debt():
     assert "Điều chỉnh trên hóa đơn (phí MPOS…)" in col
     assert "Điều chỉnh trên hóa đơn (phí MPOS…)" not in [c.value for c in wb[ce.SHEET_CURRENT][1]]
     assert ws[f"{col['Số tiền Nợ còn lại']}2"].value.startswith(
-        f"={col['TỔNG SAU VAT']}2+{col['Điều chỉnh trên hóa đơn (phí MPOS…)']}2-SUM(")
+        f"={col['TỔNG SAU VAT']}2+{col['Điều chỉnh trên hóa đơn (phí MPOS…)']}2-{col['Số tiền thanh toán trong tháng']}2")

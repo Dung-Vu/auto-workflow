@@ -9,14 +9,17 @@ Builds a workbook from confirmed sale orders:
                         to any invoice (only when there are some).
 
 Payments are read from each order's posted customer invoices
-(``invoice_payments_widget``) and grouped per payment into deposit rounds
-L1, L2, ... — extra L-columns appear only when some order needs them.
+(``invoice_payments_widget``). Per Accounting's request (task 30099, 12/2026)
+each sheet shows ONE column with the total paid inside the month and ONE
+column listing the payment dates; cash dated outside the month goes to a
+separate column (shown only if any) so the remaining debt stays correct.
 
 Money columns:
   - Phí không tính doanh số = amount_untaxed − (commission SP1 + commission SP2)
   - Tổng sau khi chia (HH)   = x_studio_commission_revenue (SP1 share)
+  - Ratio                    = x_studio_ratio (commission split between salespeople)
   - Số tiền hoàn lại khách   = cash refunded on credit notes (column shown only if any)
-  - Số tiền nợ còn lại       = amount_total − (L1 + L2 + ... − refunded) (current receivable)
+  - Số tiền nợ còn lại       = amount_total − (paid in month + paid outside month − refunded)
 
 The scheduler runs on day 1 of each month at 23:00 ICT (16:00 UTC) and exports
 the PREVIOUS month — Accounting finishes the bank sub-ledger for the last days
@@ -58,7 +61,7 @@ ORDER_FIELDS = [
     "name", "date_order", "partner_id", "x_studio_tn_khch_hng", "x_studio_phone",
     "x_sale_order_tag_ids", "amount_undiscounted", "x_studio_total_discount",
     "amount_untaxed", "amount_tax", "amount_total",
-    "x_studio_commission_revenue", "x_studio_commission_revenue_sp2",
+    "x_studio_commission_revenue", "x_studio_commission_revenue_sp2", "x_studio_ratio",
     "x_studio_selection_field_q4_1imrcsjj8", "user_id", "x_studio_salesperson_2",
     "invoice_ids",
 ]
@@ -293,6 +296,8 @@ def build_report(year, month, client=None):
         refunds_o = cash.get("out", [])
         total = float(o.get("amount_total") or 0.0)
         paid = sum(p["amount"] for p in pays_o)
+        in_month = [p for p in pays_o if p["date"] and month_start <= p["date"] <= month_end]
+        paid_in_month = sum(p["amount"] for p in in_month)
         refunded = sum(p["amount"] for p in refunds_o)
         adjustment = adjustments.get(o["id"], 0.0)
         sp1 = float(o.get("x_studio_commission_revenue") or 0.0)
@@ -317,7 +322,12 @@ def build_report(year, month, client=None):
             "total": total,
             "commission_sp1": sp1,
             "commission_sp2": sp2,
+            "ratio": float(o.get("x_studio_ratio") or 0.0),
             "payments": pays_o,
+            "paid_in_month": paid_in_month,
+            "pay_dates": ", ".join(sorted({p["date"].strftime("%d/%m/%Y") for p in in_month},
+                                          key=lambda d: d[6:] + d[3:5] + d[:2])),
+            "paid_other": paid - paid_in_month,
             "refunds": refunds_o,
             "refunded": refunded,
             "invoice_adjustment": adjustment,
@@ -355,11 +365,12 @@ def build_report(year, month, client=None):
 # ---------------------------------------------------------------------------
 
 MONEY_FMT = "#,##0"
+RATIO_FMT = "0.00"
 DATE_FMT = "dd/mm/yyyy"
 
 
 def _columns(rows):
-    max_l = max([len(r["payments"]) for r in rows] + [1])
+    has_paid_other = any(round(r["paid_other"]) for r in rows)
     has_sp2 = any(r["commission_sp2"] for r in rows)
     has_refund = any(r["refunded"] for r in rows)
     has_adjustment = any(round(r["invoice_adjustment"]) for r in rows)
@@ -380,9 +391,13 @@ def _columns(rows):
     ]
     if has_sp2:
         cols.append(("TỔNG SAU KHI CHIA (HH) - SALER 2", "commission_sp2", "money"))
-    for n in range(1, max_l + 1):
-        cols.append((f"Số tiền Cọc L{n}", ("pay_amount", n - 1), "money"))
-        cols.append((f"Ngày chuyển cọc L{n}", ("pay_date", n - 1), "date"))
+    cols += [
+        ("Ratio", "ratio", "ratio"),
+        ("Số tiền thanh toán trong tháng", "paid_in_month", "money"),
+        ("Ngày thanh toán", "pay_dates", None),
+    ]
+    if has_paid_other:
+        cols.append(("Đã thanh toán ngoài tháng", "paid_other", "money"))
     if has_refund:
         cols.append(("Số tiền hoàn lại khách", "refunded", "money"))
     if has_adjustment:
@@ -396,11 +411,6 @@ def _columns(rows):
 
 
 def _cell_value(row, key):
-    if isinstance(key, tuple):
-        kind, idx = key
-        if idx >= len(row["payments"]):
-            return None
-        return row["payments"][idx]["amount" if kind == "pay_amount" else "date"]
     return row[key]
 
 
@@ -417,11 +427,12 @@ def _row_formula(key, r, letters):
     if key == "total":
         return f"={L('untaxed')}+{L('tax')}"
     if key == "remaining":
-        paid = [f"{col}{r}" for k, col in letters.items() if isinstance(k, tuple) and k[0] == "pay_amount"]
         formula = f"={L('total')}"
         if "invoice_adjustment" in letters:
             formula += f"+{L('invoice_adjustment')}"
-        formula += f"-SUM({','.join(paid)})"
+        formula += f"-{L('paid_in_month')}"
+        if "paid_other" in letters:
+            formula += f"-{L('paid_other')}"
         if "refunded" in letters:
             formula += f"+{L('refunded')}"
         return formula
@@ -453,6 +464,8 @@ def render_xlsx(report):
                     cell.number_format = MONEY_FMT
                 elif kind == "date":
                     cell.number_format = DATE_FMT
+                elif kind == "ratio":
+                    cell.number_format = RATIO_FMT
         if rows:
             total_row = len(rows) + 2
             ws.cell(row=total_row, column=1, value="TỔNG").font = Font(bold=True)
@@ -466,6 +479,8 @@ def render_xlsx(report):
             width = 14 if kind else 22
             if label in ("Địa chỉ", "Tên khách hàng", "Saler"):
                 width = 34
+            elif kind == "ratio":
+                width = 8
             ws.column_dimensions[get_column_letter(c)].width = width
         ws.row_dimensions[1].height = 48
         ws.freeze_panes = "C2"

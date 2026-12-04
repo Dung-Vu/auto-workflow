@@ -20,6 +20,7 @@ class FakeOdoo:
         self.partners = {}
         self.tags = {}
         self.inv_lines = []
+        self.so_lines = []
         self.writes = []
         self.created = []
         self.executed = []
@@ -43,6 +44,11 @@ class FakeOdoo:
         if model == "account.move.line":
             ids = set([v for f, op, v in domain if f == "move_id"][0])
             return [ln for ln in self.inv_lines if ln["move_id"][0] in ids]
+        if model == "sale.order.line":
+            d = {f: (op, v) for f, op, v in domain}
+            assert d["product_id.name"] == ("=ilike", ce.KTS_PRODUCT_NAME)
+            ids = set(d["order_id"][1])
+            return [ln for ln in self.so_lines if ln["order_id"][0] in ids]
         if model == "ir.attachment":
             return []
         if model == "mail.message":
@@ -317,3 +323,21 @@ def test_invoice_only_lines_adjust_remaining_debt():
     assert "Điều chỉnh trên hóa đơn (phí MPOS…)" not in [c.value for c in wb[ce.SHEET_CURRENT][1]]
     assert ws[f"{col['Số tiền Nợ còn lại']}2"].value.startswith(
         f"={col['TỔNG SAU VAT']}2+{col['Điều chỉnh trên hóa đơn (phí MPOS…)']}2-{col['Số tiền thanh toán trong tháng']}2")
+
+
+def test_kts_discount_column_after_total_discount():
+    f = _fake()
+    f.so_lines = [{"order_id": [1, "SO-SEP"], "price_subtotal": -5000.0},
+                  {"order_id": [1, "SO-SEP"], "price_subtotal": -1000.0}]
+    r = ce.build_report(2026, 9, client=f)
+    assert r["current"][0]["kts_discount"] == 6000.0
+    assert r["debt"][0]["kts_discount"] == 0.0
+    wb = load_workbook(io.BytesIO(ce.render_xlsx(r)))
+    for title in (ce.SHEET_CURRENT, ce.SHEET_DEBT):
+        head = [c.value for c in wb[title][1]]
+        assert head[head.index("Total Discount") + 1] == "Chiết khấu KTS"
+    ws = wb[ce.SHEET_CURRENT]
+    head = [c.value for c in ws[1]]
+    c = head.index("Chiết khấu KTS") + 1
+    assert ws.cell(row=2, column=c).value == 6000.0
+    assert str(ws.cell(row=len(r["current"]) + 2, column=c).value).startswith("=SUM(")

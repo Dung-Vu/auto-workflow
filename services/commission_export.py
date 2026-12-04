@@ -17,6 +17,8 @@ separate column (shown only if any) so the remaining debt stays correct.
 Money columns:
   - Phí không tính doanh số = amount_untaxed − (commission SP1 + commission SP2)
   - Tổng sau khi chia (HH)   = x_studio_commission_revenue (SP1 share)
+  - Chiết khấu KTS           = order lines of the product "Chiết khấu KTS" (negative
+                               price, already inside amount_untaxed), shown as a positive amount
   - Ratio                    = x_studio_ratio (commission split between salespeople)
   - Số tiền hoàn lại khách   = cash refunded on credit notes (column shown only if any)
   - Số tiền nợ còn lại       = amount_total − (paid in month + paid outside month − refunded)
@@ -66,6 +68,7 @@ ORDER_FIELDS = [
     "invoice_ids",
 ]
 ORDER_STATE_FIELD = "x_studio_selection_field_q4_1imrcsjj8"
+KTS_PRODUCT_NAME = "Chiết khấu KTS"
 
 
 # ---------------------------------------------------------------------------
@@ -204,6 +207,23 @@ def _invoice_adjustments(client, orders):
     return dict(result)
 
 
+def _kts_discounts(client, order_ids):
+    """Return {order_id: amount} of architect discount lines ("Chiết khấu KTS"), as a positive number.
+
+    Sales add the discount as a product line with a negative price, so it is
+    already deducted from amount_untaxed but not counted in "Total Discount".
+    """
+    result = defaultdict(float)
+    for chunk in _chunks(order_ids):
+        lines = client.search_read("sale.order.line", [
+            ("order_id", "in", chunk), ("product_id.name", "=ilike", KTS_PRODUCT_NAME),
+        ], ["order_id", "price_subtotal"])
+        for line in lines:
+            order_id = line["order_id"][0] if isinstance(line["order_id"], (list, tuple)) else line["order_id"]
+            result[order_id] -= float(line.get("price_subtotal") or 0.0)
+    return dict(result)
+
+
 def _docs_with_cash_in_month(client, month_start, month_end):
     """Customer invoices/credit notes reconciled with a payment/bank entry dated in the month."""
     parts = client.search_read("account.partial.reconcile", [
@@ -284,6 +304,7 @@ def build_report(year, month, client=None):
     orders = _read_orders(client, list(current_ids) + list(old_ids))
     payments = _order_payments(client, orders)
     adjustments = _invoice_adjustments(client, orders)
+    kts = _kts_discounts(client, [o["id"] for o in orders])
     partners = _partner_info(client, [o["partner_id"][0] for o in orders if o.get("partner_id")])
     tag_names = _name_map(client, "x_sale_order_tag",
                           [t for o in orders for t in o.get("x_sale_order_tag_ids") or []], "x_name")
@@ -316,6 +337,7 @@ def build_report(year, month, client=None):
             "phone": o.get("x_studio_phone") or partner.get("phone", ""),
             "undiscounted": float(o.get("amount_undiscounted") or 0.0),
             "discount": float(o.get("x_studio_total_discount") or 0.0),
+            "kts_discount": kts.get(o["id"], 0.0),
             "non_revenue_fee": float(o.get("amount_untaxed") or 0.0) - (sp1 + sp2),
             "untaxed": float(o.get("amount_untaxed") or 0.0),
             "tax": float(o.get("amount_tax") or 0.0),
@@ -383,6 +405,7 @@ def _columns(rows):
         ("SĐT khách (Nếu có)", "phone", None),
         ("Số tiền trước chiết khấu", "undiscounted", "money"),
         ("Total Discount", "discount", "money"),
+        ("Chiết khấu KTS", "kts_discount", "money"),
         ("PHÍ KHÔNG TÍNH DOANH SỐ", "non_revenue_fee", "money"),
         ("TỔNG TIỀN SAU CHIẾT KHẤU (CHƯA BAO GỒM VAT)", "untaxed", "money"),
         ("VAT", "tax", "money"),

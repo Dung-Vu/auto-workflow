@@ -10,6 +10,9 @@ date_confirmed=False, then:
   4. Call ir.sequence.next_by_code('approval.banhanh')
   5. Write x_studio_documents_number = "{seq}/{doc_type}-{dept}/{company}"
 
+Since 2026-12-08 (HR request) the department segment is dropped:
+    "{seq}/{doc_type}-{company}"  e.g. "4321/TB-BON"
+
 This service receives a webhook from Odoo (simplified server action = 2 lines)
 and performs the same logic via XML-RPC. Guard: only assigns if the field is
 empty (fixes the original bug where every save consumed a sequence number).
@@ -22,21 +25,21 @@ Odoo server action 1922 should be replaced with:
 import json
 import logging
 import os
-from datetime import datetime
+import re
+from datetime import datetime, timedelta, timezone
 
 from config import Config
 from services.odoo_client import odoo
 
 logger = logging.getLogger(__name__)
 
-# ─── Mappings (from original automation code) ───
-DEPT_MAP = {
-    "Business Development": "BD",
-    "Marketing": "MKT",
-    "Supply Chain": "SC",
-    "Accounting": "ACC",
-    "Human Resources": "HR",
-}
+# ─── Mappings ───
+# Format (HR, 2026-12-08): "{seq}/{type}-{company}", e.g. "4321/TB-BON".
+# Older numbers carry a department segment: "{seq}/{type}-{dept}/{company}".
+# Both shapes count as auto-generated; anything else (typed by hand) is never touched.
+AUTO_NUMBER_RE = re.compile(
+    r"^(?P<seq>\d+)/(?P<type>[A-Z]{2})-(?:(?P<dept>[A-Za-z]+)/)?(?P<company>[A-Z]{3})$"
+)
 
 COMPANY_MAP = {
     "Bonario Vietnam": "BON",
@@ -51,6 +54,7 @@ _total_requests = 0
 _total_assigned = 0
 _total_skipped_has_number = 0
 _total_errors = 0
+_total_type_synced = 0
 _last_result = None
 
 # Polling fallback stats
@@ -58,6 +62,43 @@ _poller_running = False
 _poller_last_run = None
 _poller_total_runs = 0
 _poller_total_assigned = 0
+
+
+def _format_number(seq, doc_type, company_code):
+    return f"{seq}/{doc_type}-{company_code}"
+
+
+def _synced_type_number(existing, doc_type):
+    """Return the number rebuilt with doc_type (current format, no department),
+    or None if nothing should change (no type chosen, same type, or hand-typed)."""
+    if not existing or not doc_type:
+        return None
+    m = AUTO_NUMBER_RE.match(existing.strip())
+    if not m or m.group("type") == doc_type:
+        return None
+    return _format_number(m.group("seq"), doc_type, m.group("company"))
+
+
+def _sync_doc_type(rec) -> dict:
+    """Number was assigned before the user picked the document type (poller runs
+    every 30s, users usually pick the type after the first save) → keep the
+    sequence, update the type segment while the request is not confirmed."""
+    global _total_type_synced
+    if rec.get("date_confirmed"):
+        return None
+    new_number = _synced_type_number(rec.get("x_studio_documents_number"), rec.get("x_studio_documents_types"))
+    if not new_number:
+        return None
+    odoo.write("approval.request", [rec["id"]], {"x_studio_documents_number": new_number})
+    _total_type_synced += 1
+    logger.info(f"[DOC-NUM]   {rec.get('name','?')}: type synced '{rec.get('x_studio_documents_number')}' → '{new_number}'")
+    return {
+        "approval_id": rec["id"],
+        "name": rec.get("name"),
+        "action": "type_synced",
+        "old_number": rec.get("x_studio_documents_number"),
+        "doc_number": new_number,
+    }
 
 
 def generate_doc_number(approval_id: int) -> dict:
@@ -79,7 +120,7 @@ def generate_doc_number(approval_id: int) -> dict:
         # 1. Fetch the approval.request record
         recs = odoo.read("approval.request", [approval_id], fields=[
             "id", "name", "request_owner_id", "x_studio_documents_number",
-            "x_studio_documents_types", "company_id",
+            "x_studio_documents_types", "company_id", "date_confirmed",
         ])
         if not recs:
             raise ValueError(f"approval.request {approval_id} not found")
@@ -89,6 +130,10 @@ def generate_doc_number(approval_id: int) -> dict:
 
         # 2. Guard: skip if already has a document number (fixes waste bug)
         if existing:
+            synced = _sync_doc_type(rec)
+            if synced:
+                _last_result = synced
+                return synced
             _total_skipped_has_number += 1
             logger.info(f"[DOC-NUM]   {rec.get('name','?')}: already has '{existing}' — skip")
             result = {
@@ -101,26 +146,8 @@ def generate_doc_number(approval_id: int) -> dict:
             _last_result = result
             return result
 
-        # 3. Lookup hr.employee by request_owner_id
         owner = rec.get("request_owner_id")
-        owner_id = owner[0] if isinstance(owner, (list, tuple)) else owner
         owner_name = owner[1] if isinstance(owner, (list, tuple)) and len(owner) > 1 else "?"
-
-        dept_code = "NoDept"
-        if owner_id:
-            emps = odoo.search_read(
-                "hr.employee",
-                [["user_id", "=", owner_id]],
-                fields=["id", "department_id"],
-                limit=1,
-            )
-            if emps:
-                dept = emps[0].get("department_id")
-                dept_name = dept[1] if isinstance(dept, (list, tuple)) else None
-                dept_code = DEPT_MAP.get(dept_name, "OTH") if dept_name else "NoDept"
-                logger.info(f"[DOC-NUM]   Owner={owner_name}, dept={dept_name} → {dept_code}")
-            else:
-                logger.warning(f"[DOC-NUM]   No hr.employee found for user_id={owner_id}")
 
         # 4. Map company → company_code
         company = rec.get("company_id")
@@ -140,7 +167,7 @@ def generate_doc_number(approval_id: int) -> dict:
             logger.warning(f"[DOC-NUM]   next_by_code returned None — using fallback '{seq_num}'")
 
         # 7. Build document number
-        doc_number = f"{seq_num}/{doc_type}-{dept_code}/{company_code}"
+        doc_number = _format_number(seq_num, doc_type, company_code)
         logger.info(f"[DOC-NUM]   Generated: {doc_number}")
 
         # 8. Write back to approval.request
@@ -157,7 +184,6 @@ def generate_doc_number(approval_id: int) -> dict:
             "doc_number": doc_number,
             "seq_num": seq_num,
             "doc_type": doc_type,
-            "dept_code": dept_code,
             "company_code": company_code,
             "owner": owner_name,
         }
@@ -176,6 +202,7 @@ def get_approval_doc_number_status() -> dict:
         "total_requests": _total_requests,
         "total_assigned": _total_assigned,
         "total_skipped_has_number": _total_skipped_has_number,
+        "total_type_synced": _total_type_synced,
         "total_errors": _total_errors,
         "last_result": _last_result,
         "poller_active": _poller_running,
@@ -205,8 +232,10 @@ def _poll_missing_doc_numbers():
         ["x_studio_documents_number", "=", False],
     ], limit=50)
 
+    synced = _poll_type_changes()
+
     if not rec_ids:
-        return 0
+        return synced
 
     logger.info(f"[DOC-NUM] Poller: {len(rec_ids)} approval(s) missing doc number")
 
@@ -221,7 +250,27 @@ def _poll_missing_doc_numbers():
             # Already counted in generate_doc_number, no duplicate increment needed
 
     _poller_total_assigned += assigned
-    return assigned
+    return assigned + synced
+
+
+def _poll_type_changes() -> int:
+    """Unconfirmed requests (last 60 days) whose type segment no longer matches
+    the chosen document type."""
+    since = (datetime.now(timezone.utc) - timedelta(days=60)).strftime("%Y-%m-%d %H:%M:%S")
+    recs = odoo.search_read("approval.request", [
+        ["date_confirmed", "=", False],
+        ["x_studio_documents_number", "!=", False],
+        ["x_studio_documents_types", "!=", False],
+        ["create_date", ">=", since],
+    ], fields=["id", "name", "x_studio_documents_number", "x_studio_documents_types", "date_confirmed"], limit=200)
+    synced = 0
+    for rec in recs:
+        try:
+            if _sync_doc_type(rec):
+                synced += 1
+        except Exception as e:
+            logger.error(f"[DOC-NUM] Poller: type sync error on approval {rec.get('id')}: {e}")
+    return synced
 
 
 def _poller_loop():
@@ -240,7 +289,7 @@ def _poller_loop():
             count = _poll_missing_doc_numbers()
             _poller_last_run = datetime.now().isoformat()
             if count:
-                logger.info(f"[DOC-NUM] Poller run #{_poller_total_runs}: assigned {count} doc number(s)")
+                logger.info(f"[DOC-NUM] Poller run #{_poller_total_runs}: assigned/synced {count} doc number(s)")
         except Exception as e:
             logger.error(f"[DOC-NUM] Poller error: {e}")
 

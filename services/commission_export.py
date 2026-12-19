@@ -19,6 +19,8 @@ Money columns:
   - Tổng sau khi chia (HH)   = x_studio_commission_revenue (SP1 share)
   - Chiết khấu KTS           = order lines of the product "Chiết khấu KTS" (negative
                                price, already inside amount_untaxed), shown as a positive amount
+  - Phân loại                = "Arte" when the order has a product whose name contains
+                               "-ARTE-" (brand code). Blank otherwise. Not written back to Odoo.
   - Ratio                    = x_studio_ratio (commission split between salespeople)
   - Số tiền hoàn lại khách   = cash refunded on credit notes (column shown only if any)
   - Số tiền nợ còn lại       = amount_total − (paid in month + paid outside month − refunded)
@@ -69,6 +71,10 @@ ORDER_FIELDS = [
 ]
 ORDER_STATE_FIELD = "x_studio_selection_field_q4_1imrcsjj8"
 KTS_PRODUCT_NAME = "Chiết khấu KTS"
+# Brand token inside the product display name, e.g. "W-EU-ARTE-TALI-60723".
+# A fee line that only mentions Arte in its description does not count.
+ARTE_NAME_MARK = "-ARTE-"
+ARTE_LABEL = "Arte"
 
 
 # ---------------------------------------------------------------------------
@@ -224,6 +230,19 @@ def _kts_discounts(client, order_ids):
     return dict(result)
 
 
+def _arte_order_ids(client, order_ids):
+    """Orders that contain an Arte product (name contains "-ARTE-")."""
+    found = set()
+    for chunk in _chunks(order_ids):
+        lines = client.search_read("sale.order.line", [
+            ("order_id", "in", chunk), ("product_id.name", "ilike", ARTE_NAME_MARK),
+        ], ["order_id"])
+        for line in lines:
+            order_id = line["order_id"][0] if isinstance(line["order_id"], (list, tuple)) else line["order_id"]
+            found.add(order_id)
+    return found
+
+
 def _docs_with_cash_in_month(client, month_start, month_end):
     """Customer invoices/credit notes reconciled with a payment/bank entry dated in the month."""
     parts = client.search_read("account.partial.reconcile", [
@@ -304,7 +323,9 @@ def build_report(year, month, client=None):
     orders = _read_orders(client, list(current_ids) + list(old_ids))
     payments = _order_payments(client, orders)
     adjustments = _invoice_adjustments(client, orders)
-    kts = _kts_discounts(client, [o["id"] for o in orders])
+    order_ids = [o["id"] for o in orders]
+    kts = _kts_discounts(client, order_ids)
+    arte_ids = _arte_order_ids(client, order_ids)
     partners = _partner_info(client, [o["partner_id"][0] for o in orders if o.get("partner_id")])
     tag_names = _name_map(client, "x_sale_order_tag",
                           [t for o in orders for t in o.get("x_sale_order_tag_ids") or []], "x_name")
@@ -332,6 +353,7 @@ def build_report(year, month, client=None):
             "order_date": _utc_str_to_ict_date(o.get("date_order")),
             "name": o["name"],
             "tags": ", ".join(tag_names.get(t, "") for t in o.get("x_sale_order_tag_ids") or []),
+            "classification": ARTE_LABEL if o["id"] in arte_ids else "",
             "customer": o.get("x_studio_tn_khch_hng") or (o["partner_id"][1] if o.get("partner_id") else ""),
             "address": partner.get("address", ""),
             "phone": o.get("x_studio_phone") or partner.get("phone", ""),
@@ -400,6 +422,7 @@ def _columns(rows):
         ("Ngày báo giá", "order_date", "date"),
         ("Số đơn hàng", "name", None),
         ("SO Tags", "tags", None),
+        ("Phân loại", "classification", None),
         ("Tên khách hàng", "customer", None),
         ("Địa chỉ", "address", None),
         ("SĐT khách (Nếu có)", "phone", None),
@@ -502,6 +525,8 @@ def render_xlsx(report):
             width = 14 if kind else 22
             if label in ("Địa chỉ", "Tên khách hàng", "Saler"):
                 width = 34
+            elif label == "Phân loại":
+                width = 12
             elif kind == "ratio":
                 width = 8
             ws.column_dimensions[get_column_letter(c)].width = width

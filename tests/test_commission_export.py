@@ -46,9 +46,22 @@ class FakeOdoo:
             return [ln for ln in self.inv_lines if ln["move_id"][0] in ids]
         if model == "sale.order.line":
             d = {f: (op, v) for f, op, v in domain}
-            assert d["product_id.name"] == ("=ilike", ce.KTS_PRODUCT_NAME)
             ids = set(d["order_id"][1])
-            return [ln for ln in self.so_lines if ln["order_id"][0] in ids]
+            lines = [ln for ln in self.so_lines if ln["order_id"][0] in ids]
+            prod = d.get("product_id.name")
+            if prod == ("=ilike", ce.KTS_PRODUCT_NAME):
+                return lines
+            if prod == ("ilike", ce.ARTE_NAME_MARK):
+                out = []
+                for ln in lines:
+                    label = ""
+                    product = ln.get("product_id")
+                    if isinstance(product, (list, tuple)) and len(product) > 1:
+                        label = product[1] or ""
+                    if ce.ARTE_NAME_MARK in label.upper():
+                        out.append(ln)
+                return out
+            raise AssertionError(domain)
         if model == "ir.attachment":
             return []
         if model == "mail.message":
@@ -341,3 +354,26 @@ def test_kts_discount_column_after_total_discount():
     c = head.index("Chiết khấu KTS") + 1
     assert ws.cell(row=2, column=c).value == 6000.0
     assert str(ws.cell(row=len(r["current"]) + 2, column=c).value).startswith("=SUM(")
+
+
+def test_arte_classification_column_after_so_tags():
+    f = _fake()
+    f.so_lines = [
+        {"order_id": [1, "SO-SEP"], "product_id": [9, "[60723] W-EU-ARTE-TALI-60723"]},
+        {"order_id": [2, "SO-OLD"], "product_id": [8, "[KH]-PHÍ PHỤ PHÍ PHÁT SINH"],
+         "name": "Phí đi nhanh Arte và Eijffinger"},
+    ]
+    r = ce.build_report(2026, 9, client=f)
+    current = {row["name"]: row for row in r["current"]}
+    debt = {row["name"]: row for row in r["debt"]}
+    assert current["SO-SEP"]["classification"] == "Arte"
+    assert debt["SO-OLD"]["classification"] == ""
+    wb = load_workbook(io.BytesIO(ce.render_xlsx(r)))
+    for title in (ce.SHEET_CURRENT, ce.SHEET_DEBT):
+        head = [c.value for c in wb[title][1]]
+        assert head[head.index("SO Tags") + 1] == "Phân loại"
+    ws = wb[ce.SHEET_CURRENT]
+    head = [c.value for c in ws[1]]
+    col = head.index("Phân loại") + 1
+    assert ws.cell(row=2, column=col).value == "Arte"
+    assert ws.cell(row=len(r["current"]) + 2, column=col).value is None

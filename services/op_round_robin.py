@@ -17,6 +17,7 @@ import xmlrpc.client
 from datetime import datetime, timezone
 
 from config import Config
+from services import op_custom_orders as custom
 
 log = logging.getLogger(__name__)
 OP_IDS = (23, 6, 27)  # 25 is deliberately never eligible
@@ -55,11 +56,11 @@ def get_models():
     )
 
 
-def _call(models, method, args, kwargs=None):
+def _call(models, method, args, kwargs=None, model="sale.order"):
     return models.execute_kw(
         Config.ODOO_DB, Config.OP_ROUND_ROBIN_ODOO_UID or Config.ODOO_UID,
         Config.OP_ROUND_ROBIN_ODOO_API_KEY or Config.ODOO_API_KEY,
-        "sale.order", method, args, kwargs or {},
+        model, method, args, kwargs or {},
     )
 
 
@@ -71,7 +72,7 @@ def get_op_list(company_id):
 def get_unassigned_quotations(models):
     return _call(models, "search_read", [[
         ("state", "=", "draft"), (FIELD, "=", False),
-    ]], {"fields": ["id", "name", "company_id"], "order": "id asc"})
+    ]], {"fields": ["id", "name", "company_id", "create_date"], "order": "id asc"})
 
 
 def get_last_assigned_op(models, current_order_id, ops=None):
@@ -85,7 +86,20 @@ def get_last_assigned_op(models, current_order_id, ops=None):
     return rows[0][FIELD][0] if rows and rows[0].get(FIELD) else None
 
 
-def process_round_robin(models, order):
+def get_next_op(models, order_id, ops):
+    last = get_last_assigned_op(models, order_id, ops)
+    return last, ops[(ops.index(last) + 1) % len(ops)] if last in ops else ops[0]
+
+
+def make_custom_router(models):
+    if not custom.enabled():
+        return None
+    return custom.CustomRouter(
+        lambda model, method, args, kwargs: _call(models, method, args, kwargs, model),
+        lambda order_id: get_next_op(models, order_id, get_op_list(None))[1], FIELD)
+
+
+def process_round_robin(models, order, router=None):
     company = order.get("company_id")
     if not company:
         log.warning("Order %s has no company; skipping", order["id"])
@@ -93,8 +107,13 @@ def process_round_robin(models, order):
     ops = get_op_list(company[0])
     if not ops:
         return None
-    last = get_last_assigned_op(models, order["id"], ops)
-    chosen = ops[(ops.index(last) + 1) % len(ops)] if last in ops else ops[0]
+    last, chosen = get_next_op(models, order["id"], ops)
+    rotated = chosen
+    tracked = router is not None and custom.in_scope(order)
+    if tracked and router.kinds([order["id"]])[order["id"]] == custom.FULL:
+        # Does not consume a turn: the rotation only looks at OP_IDS. A later
+        # standard line hands the order to whoever is next at that moment.
+        chosen, rotated = Config.OP_CUSTOM_OP_ID, None
     # Recheck eligibility to avoid overwriting changes since the initial poll.
     eligible = _call(models, "search_read", [[
         ("id", "=", order["id"]), ("state", "=", "draft"), (FIELD, "=", False),
@@ -103,6 +122,8 @@ def process_round_robin(models, order):
         return None
     if not _call(models, "write", [[order["id"]], {FIELD: chosen}]):
         raise RuntimeError("OP assignment write returned false")
+    if tracked:
+        router.assigned(order["id"], chosen, rotated)
     log.info("Order %s company=%s last_op=%s -> OP %s", order["id"], company[0], last, chosen)
     return chosen
 
@@ -175,11 +196,12 @@ class RoundRobinWorker:
         return {"enabled": Config.OP_ROUND_ROBIN_ENABLED,
                 "running": bool(self._thread and self._thread.is_alive()),
                 "stopping": bool(self._thread and self._thread.is_alive() and self._stop.is_set()),
-                "op_ids": get_op_list(None), "consecutive_errors": self.errors,
+                "op_ids": get_op_list(None), "custom_op_id": Config.OP_CUSTOM_OP_ID if custom.enabled() else None,
+                "consecutive_errors": self.errors,
                 "last_poll": self.last_poll}
 
     def _run(self):
-        models = None
+        models = router = None
         try:
             if self._stop.wait(random.uniform(10, 30)):
                 return
@@ -187,11 +209,14 @@ class RoundRobinWorker:
                 try:
                     if models is None:
                         models = get_models()
+                        router = make_custom_router(models)
                     orders = get_unassigned_quotations(models)
                     for order in orders:
                         if self._stop.is_set():
                             break
-                        process_round_robin(models, order)
+                        process_round_robin(models, order, router)
+                    if router is not None:
+                        router.poll(self._stop.is_set)
                     self.errors = 0
                     self.last_poll = datetime.now(timezone.utc).isoformat()
                 except Exception as exc:

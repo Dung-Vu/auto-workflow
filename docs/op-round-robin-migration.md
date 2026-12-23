@@ -20,6 +20,23 @@ Importing it does not start threads, register signals or contact Odoo.
   This is NOT an atomic compare-and-set: a concurrent human/worker can still
   change the order between recheck and write. Single-writer cutover is mandatory.
 
+## Custom products (`services/op_custom_orders.py`)
+
+Active only when `OP_CUSTOM_OP_ID`, `OP_CUSTOM_PARTNER_ID` and `OP_CUSTOM_SINCE`
+(UTC) are all set; applies to orders named `BG-…`/`O-BG-…` created since then.
+
+- Custom = the word "Custom" (Customized, Customize…) in the product/variant name
+  or line description. Services, down payments, sections and notes are ignored.
+- All products custom: OP = custom OP, without consuming a rotation turn.
+- Mixed: rotation OP stays; the custom OP's contact is added as follower once.
+- No product yet or standard only: plain rotation.
+- Re-evaluated in the same poll loop when lines change while draft/sent, plus one
+  last time after confirmation. If a full-custom order gains a standard product it
+  returns to its original rotation OP (or the next one if it never had one).
+- `DATA_DIR/op_custom_state.json` records what this worker wrote. Any other OP is a
+  human choice and is never overwritten; a lost file only makes it more cautious.
+- Turn off: clear `OP_CUSTOM_OP_ID` and restart; plain rotation continues.
+
 ## Configuration and lifecycle
 
 `OP_ROUND_ROBIN_ENABLED=false` by default. Explicitly enable after cutover approval.

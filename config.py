@@ -110,6 +110,21 @@ class Config:
                      "op_round_robin.lock"),
     )
 
+    # Custom products (helpdesk 1738): full-custom orders go to one OP, mixed orders keep the
+    # rotation OP and add that person as follower. Off until all three values are set.
+    # OP_ID is an x_op_in_charge id, PARTNER_ID a res.partner id, SINCE a UTC datetime.
+    OP_CUSTOM_OP_ID = int(os.getenv("OP_CUSTOM_OP_ID") or "0") or None
+    OP_CUSTOM_PARTNER_ID = int(os.getenv("OP_CUSTOM_PARTNER_ID") or "0") or None
+    OP_CUSTOM_SINCE = os.getenv("OP_CUSTOM_SINCE", "").strip()
+    OP_CUSTOM_ORDER_PREFIXES = tuple(
+        x.strip() for x in os.getenv("OP_CUSTOM_ORDER_PREFIXES", "BG-,O-BG-").split(",") if x.strip()
+    )
+    OP_CUSTOM_STATE_PATH = os.getenv(
+        "OP_CUSTOM_STATE_PATH",
+        os.path.join(os.getenv("DATA_DIR", os.path.join(os.path.dirname(__file__), "data")),
+                     "op_custom_state.json"),
+    )
+
     # sale.order IDs whose commission is set manually (business-approved
     # exceptions) — the watcher never recalculates/overwrites them.
     COMMISSION_REVENUE_SKIP_SO_IDS = [
